@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -343,7 +344,17 @@ static int is_the_editor(void) {
 
 __attribute__((constructor))
 static void sc2ed_fix_init(void) {
-    if (!is_the_editor()) return;   /* a helper process -- do nothing at all */
+    if (!is_the_editor()) {
+        /*
+         * A helper process. On macOS 27, AppKit opens libobjc-trampolines.dylib
+         * the first time it sets up its view classes. BlizzardBrowser's sandbox
+         * blocks that file, which kills the Battle.net login page and leaves the
+         * login window blank. This runs before the sandbox starts, so load it
+         * now and leave everything else in the helper alone.
+         */
+        imp_implementationWithBlock(^(id self) { (void)self; });
+        return;
+    }
     logf_("sc2ed_fix: loaded (pid %d, %zu patch(es), %zu hook(s))",
           getpid(), (size_t)NFIXES, (size_t)NHOOKS);
     log_environment();
