@@ -48,11 +48,14 @@ static fix_t FIXES[] = {
 
 typedef struct {
     const char          *name;
-    const unsigned char *sig;      /* bytes at the call site, starting with E8 */
+    const unsigned char *sig;       /* bytes around the call site */
     size_t               siglen;
-    unsigned long long   site;      /* address of the E8 */
+    size_t               call_off;  /* offset of the call's E8 within sig */
+    unsigned long long   hint;      /* known address for the verified build, 0 = scan only */
     void                *hook;      /* our replacement */
+    void               **orig;      /* receives the function the call went to */
     int                  done;
+    int                  warned;    /* problem with this site already logged */
 } hook_t;
 
 /*
@@ -67,14 +70,14 @@ typedef struct {
  * Return a 32bpp copy so the Editor's existing 32bpp path handles it. AppKit
  * does the conversion, so this works whatever exotic format macOS returns.
  */
-#define MAKE_IMAGE_REP 0x103baa320ULL
 typedef id (*mkrep_t)(void *, unsigned, unsigned, unsigned, unsigned, unsigned);
+static void *orig_make_image_rep;   /* set by install_hook before the call is redirected */
 
 static void logf_(const char *fmt, ...);
 
 static id hk_make_image_rep(void *buf, unsigned a, unsigned b,
                             unsigned c, unsigned d, unsigned e) {
-    id result = ((mkrep_t)MAKE_IMAGE_REP)(buf, a, b, c, d, e);
+    id result = ((mkrep_t)orig_make_image_rep)(buf, a, b, c, d, e);
     if (!result) return result;
 
     /*
@@ -126,11 +129,21 @@ static id hk_make_image_rep(void *buf, unsigned a, unsigned b,
     }
 }
 
-static const unsigned char sig_mkrep[] = { 0xE8,0x51,0xA3,0x5D,0x01, 0x48,0x85,0xC0 };
+/*
+ * The four bytes after E8 are the call's destination. They differ in every SC2
+ * build, so they are skipped when matching and the zeros here mean nothing.
+ */
+static const unsigned char sig_mkrep[] = {
+    0x45,0x31,0xC9, 0x48,0x89,0xDF, 0x8B,0x75,0xD0, 0x8B,0x55,0xBC,
+    0x44,0x89,0xF9, 0x45,0x89,0xE0,
+    0xE8,0x00,0x00,0x00,0x00,
+    0x48,0x85,0xC0, 0x0F,0x84
+};
 
 static hook_t HOOKS[] = {
     { "image-preview (empty object preview panes)",
-      sig_mkrep, sizeof sig_mkrep, 0x1025cffcaULL, (void *)hk_make_image_rep, 0 },
+      sig_mkrep, sizeof sig_mkrep, 18, 0x1025db368ULL,
+      (void *)hk_make_image_rep, &orig_make_image_rep, 0, 0 },
 };
 #define NHOOKS (sizeof(HOOKS)/sizeof(HOOKS[0]))
 
@@ -228,23 +241,64 @@ static unsigned char *find_site(fix_t *f, unsigned char *ts, size_t tl, int allo
     return hit;
 }
 
+/* Compare a hook's signature, skipping the call's four destination bytes. */
+static int hook_matches(const hook_t *h, const unsigned char *p) {
+    size_t after = h->call_off + 5;
+    return !memcmp(p, h->sig, h->call_off + 1) &&
+           !memcmp(p + after, h->sig + after, h->siglen - after);
+}
+
+/* Same approach as find_site: known address every pass, full scan now and then. */
+static unsigned char *find_hook_site(hook_t *h, unsigned char *ts, size_t tl, int allow_scan) {
+    if (!ts) return NULL;
+    if (h->hint) {
+        unsigned char *p = (unsigned char *)h->hint;
+        if (p >= ts && p + h->siglen <= ts + tl && hook_matches(h, p)) return p;
+    }
+    if (!allow_scan) return NULL;
+
+    unsigned char *hit = NULL;
+    for (size_t i = 0; i + h->siglen <= tl; i++) {
+        if (!hook_matches(h, ts + i)) continue;
+        if (hit) {
+            if (!h->warned) {
+                logf_("sc2ed_fix: [%s] signature is ambiguous - refusing to hook", h->name);
+                h->warned = 1;
+            }
+            return NULL;
+        }
+        hit = ts + i;
+    }
+    return hit;
+}
+
 /*
- * Redirect a call's rel32 at a known site to our hook.
+ * Redirect a call to our hook, remembering where it originally went.
  *
- * The site is a hardcoded address, so it MUST be bounds-checked against this
- * process's __text before being read. Without that check, loading into any
- * other binary (DYLD_INSERT_LIBRARIES is inherited by child processes) reads
- * an unmapped address and segfaults -- which is exactly what happened to
- * BlizzardBrowser, killing the in-editor Battle.net login.
+ * Every address is bounds-checked against this process's __text before use.
+ * If anything looks wrong the call is left alone.
  */
-static int install_hook(hook_t *h, unsigned char *ts, size_t tl) {
-    unsigned char *p = (unsigned char *)h->site;
-    if (!ts) return 0;
-    if (p < ts || p + h->siglen > ts + tl) return 0;
-    if (memcmp(p, h->sig, h->siglen)) return 0;
-    int32_t rel = (int32_t)((intptr_t)h->hook - (intptr_t)(h->site + 5));
-    if (write_bytes(p + 1, (const unsigned char *)&rel, 4))
-        logf_("sc2ed_fix: hooked [%s] at 0x%llx", h->name, h->site);
+static int install_hook(hook_t *h, unsigned char *ts, size_t tl, int allow_scan) {
+    unsigned char *p = find_hook_site(h, ts, tl, allow_scan);
+    if (!p) return 0;
+
+    unsigned char *call = p + h->call_off, *next = call + 5;
+    int32_t old_rel;
+    memcpy(&old_rel, call + 1, sizeof old_rel);
+    unsigned char *target = next + old_rel;
+    intptr_t dist = (intptr_t)h->hook - (intptr_t)next;
+    if (target < ts || target >= ts + tl || dist != (int32_t)dist) {
+        if (!h->warned) {
+            logf_("sc2ed_fix: [%s] call destination out of range - refusing to hook", h->name);
+            h->warned = 1;
+        }
+        return 0;
+    }
+
+    int32_t rel = (int32_t)dist;
+    *h->orig = target;   /* must be set before the redirect can be reached */
+    if (write_bytes(call + 1, (const unsigned char *)&rel, sizeof rel))
+        logf_("sc2ed_fix: hooked [%s] at %p", h->name, (void *)call);
     else
         logf_("sc2ed_fix: could not hook [%s]", h->name);
     return 1;
@@ -275,7 +329,7 @@ static void *worker(void *_unused) {
         for (size_t k = 0; k < NHOOKS; k++) {
             hook_t *h = &HOOKS[k];
             if (h->done) continue;
-            if (!install_hook(h, ts, tl)) continue;
+            if (!install_hook(h, ts, tl, allow_scan)) continue;
             h->done = 1;
             remaining--;
         }
